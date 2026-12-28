@@ -1,0 +1,9 @@
+/.venv/
+/.claude/
+/work/
+/local.env
+/viewer/target/
+/docker/gsplat/
+__pycache__/
+*.py[cod]
+/.ruff_cache/

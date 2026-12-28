@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# ./foundry <step>...   Build a character from a photo and a rough splat. Run ./foundry with no arguments for the list of steps.
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -f local.env ] && . ./local.env
+read -ra GPUS <<< "${GPUS:-0}"
+export CYCLES_DEVICE=${CYCLES_DEVICE:-HIP} JAX_PLATFORMS=${JAX_PLATFORMS:-cpu}
+PY=${PYTHON:-.venv/bin/python}; P=pipeline; W=$PWD/work; SKIN=$W/tex/finished.npz; RIG=work/rig.json
+mkdir -p work/{fitset,views,grey,basis,skin,tex,body,hair,turn,checks,splat/views,logs}
+
+quiet() { local log=work/logs/$1.log; shift; "$@" > "$log" 2>&1 < /dev/null || { tail -20 "$log"; echo "failed, full log: $log"; return 1; }; }
+cpu_blender() { local log=$1; shift; quiet "$log" blender -b --python-exit-code 1 -P "$@"; }
+gpu_blender() { local card=$1 log=$2; shift 2; HIP_VISIBLE_DEVICES=$card CUDA_VISIBLE_DEVICES=$card quiet "$log" blender -b --python-exit-code 1 -P "$@"; }
+all_jobs() { local bad=0 job; for job in $(jobs -p); do wait "$job" || bad=1; done; return $bad; }
+character_render() { gpu_blender "$1" "$2" $P/render/render_character.py -- "$SKIN" $RIG "${@:3}"; }
+on_every_card() { local n=${#GPUS[@]} i; for i in "${!GPUS[@]}"; do character_render "${GPUS[$i]}" "$1_$i" "${@:3}" "$2$i,$n${TAIL:-}" & done; all_jobs; }
+
+viewer() { (cd viewer && cargo build --release); }
+
+head() {
+  [ -x viewer/target/release/splat-viewer ] || viewer
+  $PY $P/head/reference_views.py
+  $PY $P/head/landmark_fit.py work/fitset work/fitset_cams.json work/fit 1000 24
+  $PY $P/head/rigid_fit.py work/fitset_detections.pkl work/fitset_cams.json work/fit/fit.npz work/v_mid.npz 450 .003 20
+  $PY $P/head/collect_scene.py work/v_mid.npz
+  $PY $P/head/shape_lips.py
+}
+
+light() {
+  local batch i=0
+  rm -f work/basis/*
+  while read -r batch; do cpu_blender basis$((i++)) $P/light/light_render.py -- basis 352 32 "$W/basis" "$batch" & done < <($PY $P/light/light_grid.py 4)
+  all_jobs
+  $PY $P/light/light_solve.py $RIG
+  cpu_blender shading $P/light/light_render.py -- final 1408 64 "$W/skin/full.exr" $RIG
+  $PY $P/light/refine_nose.py
+  $PY $P/light/eyelids.py
+}
+
+skin() {
+  cpu_blender subdivide $P/skin/subdivide.py
+  $PY $P/skin/skin_solve.py 4
+  $PY $P/skin/skin_finish.py .85
+}
+
+body() {
+  cpu_blender body $P/body/create_body.py
+  $PY $P/body/fit_body.py
+  $PY $P/body/dress_body.py
+  $PY $P/body/skin_detail.py
+}
+
+hair() {
+  [ -f work/hair/field.npz ] || $PY $P/hair/hair_field.py
+  [ -f work/hair/strands_base.npz ] || $PY $P/hair/grow_base.py 48000 24000 6000
+  $PY $P/hair/groom.py
+  $PY $P/hair/layers.py
+}
+
+paint() {
+  $PY $P/body/paint_body.py init
+  local round
+  for round in 1 2 3; do
+    character_render "${GPUS[0]}" paint 1408 48 "$W/hair/paint" 0 raw gpu
+    $PY $P/body/paint_body.py work/hair/paint.npy
+  done
+  $PY $P/body/smooth_paint.py
+}
+
+check() {
+  mkdir -p work/checks/angles; rm -f work/checks/angles/*
+  $PY $P/splat/plan_cameras.py angles work/checks/cameras.json
+  CAMS=work/checks/cameras.json on_every_card angles shots 620 64 "$W/checks/angles/v" 0 raw gpu
+  character_render "${GPUS[0]}" front 1408 200 "$W/hair/front" 0 raw gpu
+  $PY $P/checks/six_angles.py work/checks/angles work/checks/angles.png
+  $PY $P/checks/compare.py work/checks/front.png front
+  $PY $P/checks/region_scores.py front
+  $PY $P/checks/outline.py front
+}
+
+check-head() {
+  local view
+  for view in a_s11 b_front c_q35 held_60 d_profile; do cpu_blender "grey_$view" $P/checks/grey_render.py -- "$W/grey/scene.npz" $view & done
+  all_jobs
+  $PY $P/checks/grey_sheet.py work/checks/head.png
+}
+
+check-light() { $PY $P/checks/light_compare.py work/skin/full.npy; $PY $P/checks/light_sheet.py; }
+
+check-skin() {
+  local shot name rig yaw flag
+  while read -r name rig yaw flag; do cpu_blender "skin_$name" $P/skin/face_render.py -- "$SKIN" "$rig" 1000 128 "$W/tex/$name" "$yaw" $flag & done <<< "match $RIG 0
+turn $RIG 35
+side configs/rig_side.json 0 no_hair
+orange configs/rig_orange.json 0 no_hair
+turn_side configs/rig_side.json 35 no_hair"
+  all_jobs
+  $PY $P/checks/skin_sheet.py work/checks/skin.png
+}
+
+views() {
+  rm -f work/splat/views/*
+  $PY $P/splat/plan_cameras.py training work/splat/cameras.json
+  CAMS=work/splat/cameras.json on_every_card views shots 1000 64 "$W/splat/views/v" 0 raw gpu
+  $PY $P/splat/prepare.py
+}
+
+splat() {
+  GPU=${GPUS[0]} docker/run.sh python3 $P/splat/train.py work/splat/model --steps 15000
+  $PY $P/splat/trim.py work/splat/model/model.ply models/demo.ply
+}
+
+turntable() {
+  local frames=${FRAMES:-120}
+  rm -f work/turn/*
+  TAIL=,$frames on_every_card turntable turn 900 160 "$W/turn/f" 0 raw gpu
+  $PY $P/render/turn_frames.py "$frames"
+  ffmpeg -y -loglevel error -framerate 24 -i work/turn/f_%03d.png -c:v libx264 -crf 18 -pix_fmt yuv420p work/turn/turntable.mp4
+}
+
+view() { [ -x viewer/target/release/splat-viewer ] || viewer; exec viewer/target/release/splat-viewer "${MODEL:-models/demo.ply}"; }
+
+MODEL_STEPS=(head light skin body hair paint)
+usage() {
+  cat <<'HELP'
+./foundry view         open the finished splat (needs only Rust)
+
+Build the 3D model, in order:
+  head light skin body hair paint      or all of them: ./foundry model
+Check the result against the photo:
+  check-head check-light check-skin check
+Turn it into a real-time splat:
+  views splat
+Other:
+  turntable viewer
+HELP
+}
+
+[ $# -gt 0 ] || { usage; exit; }
+for step in "$@"; do
+  case $step in
+    model) for part in "${MODEL_STEPS[@]}"; do echo "== $part"; $part; done ;;
+    head|light|skin|body|hair|paint|check|check-head|check-light|check-skin|views|splat|turntable|view|viewer) echo "== $step"; $step ;;
+    *) usage; exit 1 ;;
+  esac
+done

@@ -1,0 +1,23 @@
+[project]
+name = "splat-foundry"
+version = "0.1.0"
+description = "A photo and a rough splat turned into a relightable path-traced bust, then a real-time Gaussian splat"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12,<3.13"
+dependencies = ["numpy", "scipy", "opencv-python", "openexr"]
+
+[project.optional-dependencies]
+head = ["google-gnm[predict]"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+google-gnm = { git = "https://github.com/google/GNM", rev = "69a73d4e70c0daacdb2af9e71cc8e52260868781" }
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.format]
+quote-style = "preserve"
