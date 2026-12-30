@@ -61,9 +61,11 @@ for _ in range(14):
     soft += (M @ soft - soft) * bust[:, None] * 0.7
 n0 = normals(soft, q)
 powers = [(a, b) for a in range(5) for b in range(5 - a)]
+tips = []
 for s_ in (-1, 1):
     c_ = np.flatnonzero((torso > 0.9) & (s_ * (soft[:, 0] - AX) > 0.03) & (soft[:, 1] > 0.17) & (soft[:, 1] < 0.31))
     tip = c_[soft[c_, 2].argmin()]
+    tips.append(tip)
     rel = soft - soft[tip]
     r_ = np.linalg.norm(rel, axis=1)
     near = (r_ < 0.05) & (torso > 0.8)
@@ -79,6 +81,15 @@ for s_ in (-1, 1):
     blend = np.clip((0.036 - r_) / 0.016, 0, 1)
     blend = blend * blend * (3 - 2 * blend) * near
     soft += axis * ((basis @ fit_ - w_) * blend)[:, None]
+for tip in tips:
+    center = soft[tip].copy()
+    side = np.sign(center[0] - AX)
+    rel = soft - center
+    medial = np.exp(-((rel[:, 0] / 0.055) ** 2 + (rel[:, 1] / 0.055) ** 2 + (rel[:, 2] / 0.045) ** 2))
+    medial *= torso * (soft[:, 2] < center[2] + 0.045)
+    shift = -side * 0.03 * medial
+    soft[:, 0] += shift
+    v[:, 0] += shift
 napes = (
     np.clip((0.15 - v[:, 1]) / 0.04, 0, 1)
     * np.clip((0.15 - np.hypot(v[:, 0] - AX, v[:, 2] - AZ)) / 0.03, 0, 1)

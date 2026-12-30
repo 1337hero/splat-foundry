@@ -12,7 +12,7 @@ o = HumanService.create_human(
         weight=0.47,
         proportions=0.75,
         height=0.55,
-        cupsize=0.5,
+        cupsize=1.0,
         firmness=0.6,
         race=dict(asian=0.0, caucasian=1.0, african=0.0),
     )
